@@ -121,15 +121,20 @@ grep -Eq '#2816\b' "$work/$name.map_rw_page.txt" || fail "check: physical-mappin
 if grep -Eq '#(1024|1280|1536|1792|3072|3328|3584|3840)\b' "$work/$name.map_rw_page.txt"; then
     fail "check: physical-mappings: map_rw_page: an executable prot constant appears"
 fi
-grep -Eq 'movt.*#520\b' "$work/$name.map_rw_page.txt" && grep -Eq 'movt.*#49135\b' "$work/$name.map_rw_page.txt" ||
-    fail "check: physical-mappings: map_rw_page: the policy constants (KPSS 0x0208xxxx, preservedmem tail 0xBFEFxxxx) are not in its body"
+# The expected high halfwords of the KPSS base and the preservedmem tail vary by device.
+kpss_hi=$(($(grep -o 'DEV_KPSS_BASE 0x[0-9A-Fa-f]*' "$profile/device-profile.h" | grep -o '0x[0-9A-Fa-f]*') >> 16))
+pmem_hi=$(($(grep -o 'DEV_PMEM_TAIL_FIRST 0x[0-9A-Fa-f]*' "$profile/device-profile.h" | grep -o '0x[0-9A-Fa-f]*') >> 16))
+grep -Eq "movt.*#${kpss_hi}\\b" "$work/$name.map_rw_page.txt" && grep -Eq "movt.*#${pmem_hi}\\b" "$work/$name.map_rw_page.txt" ||
+    fail "check: physical-mappings: map_rw_page: the policy constants (KPSS high 0x$(printf '%04x' $kpss_hi), preservedmem tail high 0x$(printf '%04x' $pmem_hi)) are not in its body"
 [[ $(sites map_rw_page) == 4 ]] || fail "check: physical-mappings: expected 4 calls of map_rw_page (word page, KPSS, kernel breadcrumb page, park page), found $(sites map_rw_page)"
 pass "check: physical-mappings: mmap64: 4 call sites (2 read-only physical mappers, 1 anonymous allocator, 1 policy-checked writable page mapper called four times)"
-# Check "device-register-write": the one device register write. wdt_pet is `mov r1, #1; str r1, [r0, #56]; bx lr` and
-# is called from one place.
-[[ $(grep -Ec '\bstr' "$work/$name.wdt_pet.txt") == 1 ]] && grep -Eq 'str.*\[r0, #56\]' "$work/$name.wdt_pet.txt" &&
+# Check "device-register-write": the one device register write. wdt_pet stores 1 to the RST register.
+# MSM8960: str r1, [r0, #56]  (APCS_WDT_RST = 0x38)
+# MSM8974: str r1, [r0, #4]   (KPSS8974_WDT_RST = 0x04)
+wdt_rst_off=$(grep -o 'DEV_KPSS_BASE 0xF9017' "$profile/device-profile.h" >/dev/null 2>&1 && echo 4 || echo 56)
+[[ $(grep -Ec '\bstr' "$work/$name.wdt_pet.txt") == 1 ]] && grep -Eq "str.*\\[r0, #${wdt_rst_off}\\]" "$work/$name.wdt_pet.txt" &&
     [[ $(grep -Ec '^ *[0-9a-f]+:' "$work/$name.wdt_pet.txt") -le 4 ]] ||
-    fail "check: device-register-write: wdt_pet is not a single store to [r0, #0x38]"
+    fail "check: device-register-write: wdt_pet is not a single store to [r0, #0x$(printf '%02x' $wdt_rst_off)]"
 [[ $(sites wdt_pet) == 1 ]] || fail "check: device-register-write: expected 1 call of wdt_pet, found $(sites wdt_pet)"
 pass "check: device-register-write: device register writes: one store (KPSS +0x38, the watchdog pet), one call site"
 # Check "other-process-read": the one look into another process. tz_counter_read opens /proc/<pid>/as
