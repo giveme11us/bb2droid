@@ -220,9 +220,9 @@ def validate(cfg):
         targets.append((name, rng[0], rng[1]))
         return rng
 
-    if cfg["kpss_base"] not in (0, D["KPSS_BASE"]):
-        raise Refused("device register block 0x%08x: only 0x%08x (KPSS timer/watchdog) or 0 is allowed"
-                      % (cfg["kpss_base"], D["KPSS_BASE"]))
+    if cfg["kpss_base"] not in (0, D["KPSS_BASE"], D["KPSS8974_BASE"]):
+        raise Refused("device register block 0x%08x: only 0x%08x (MSM8960), 0x%08x (MSM8974) or 0 is allowed"
+                      % (cfg["kpss_base"], D["KPSS_BASE"], D["KPSS8974_BASE"]))
     version = cfg.get("version", D["PAYLOAD_VERSION"])
     known = D["TZ_KNOWN_MASK"] if version == D["PAYLOAD_VERSION_TZ"] else D["F_KNOWN_MASK"]
     if cfg["flags"] & ~known:
@@ -959,7 +959,7 @@ def selftest():
                                       (D["H_TZ_COUNT"], 0, "schedule emptied"),
                                       (D["H_TZ_COUNT"], 25 | 4096 << 8, "more pets than a table can hold"),
                                       (D["H_NDENY"], 8, "the window slot counted as a deny range"),
-                                      (D["H_FLAGS"], 0x1E5, "an unknown flag")):
+                                      (D["H_FLAGS"], 0x2E5, "an unknown flag")):
                 edited = bytearray(blob)
                 put(edited, name, value)
                 put(edited, D["H_CHECKSUM"], blob_checksum(bytes(edited)))

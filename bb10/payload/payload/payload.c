@@ -50,7 +50,8 @@ static struct {
     u32 words;                                  /* word page, 0 = off */
     u32 log, log_len, log_at, log_state;         /* text log, 0 = off */
     u32 ring, ring_size, ring_left, ring_started, ring_err;
-    u32 kpss;                                   /* KPSS_BASE or 0 */
+    u32 kpss;                                   /* watchdog base or 0 */
+    u32 wdt_rst, wdt_en, wdt_sts, wdt_bark, wdt_bite; /* resolved watchdog register addresses */
     u32 tstate, tprev, tacc, tpm, period, ms, same, stuck_limit, cap, glitches, capped;
     u32 seq, nrec, pets, nest;
 #ifdef PAYLOAD_TZ
@@ -124,7 +125,11 @@ static u32 header_ok(u32 mem_size)
         H(H_SEG_OFF) != H_SEG || H(H_DENY_OFF) != H_DENY || H(H_RT_OFF) != H_RT ||
         H(H_RT_SIZE_F) != H_RT_SIZE)
         return 0;
-    if (H(H_KPSS_BASE) != 0 && H(H_KPSS_BASE) != KPSS_BASE)
+    if (H(H_KPSS_BASE) != 0 && H(H_KPSS_BASE) != KPSS_BASE && H(H_KPSS_BASE) != KPSS8974_BASE)
+        return 0;
+    if (H(H_KPSS_BASE) == KPSS8974_BASE && !(H(H_FLAGS) & F_WDT_KPSS_LAYOUT))
+        return 0;
+    if (H(H_KPSS_BASE) == KPSS_BASE && (H(H_FLAGS) & F_WDT_KPSS_LAYOUT))
         return 0;
 #ifdef PAYLOAD_TZ
     /* the last deny slot is the buffer window: it must not also count as a deny range, and the
@@ -227,7 +232,7 @@ static u32 wait_ms(u32 ms)
 static void wdt_pet(void)
 {
     if (S.kpss) {
-        wr32(S.kpss + KPSS_WDT_RST, 1);
+        wr32(S.wdt_rst, 1);
         S.pets++;
     }
 }
@@ -236,15 +241,16 @@ static void wdt_pet(void)
  * bite-first setting is accepted: a bark would go through TrustZone. Returns 1 when written. */
 static u32 wdt_program(u32 bark, u32 bite)
 {
-    u32 kpss = S.kpss;
+    u32 kpss = S.kpss, flags = H(H_FLAGS);
     if (!kpss || !bite || bark <= bite)
         return 0;
-    wr32(kpss + KPSS_UNK00, 0x10);
-    wr32(kpss + KPSS_WDT_EN, 0);
-    wr32(kpss + KPSS_WDT_RST, 1);
-    wr32(kpss + KPSS_WDT_BARK, bark);
-    wr32(kpss + KPSS_WDT_BITE, bite);
-    wr32(kpss + KPSS_WDT_EN, 1);
+    if (!(flags & F_WDT_KPSS_LAYOUT))
+        wr32(kpss + KPSS_UNK00, 0x10);         /* MSM8960 only: meaning unknown */
+    wr32(S.wdt_en, 0);
+    wr32(S.wdt_rst, 1);
+    wr32(S.wdt_bark, bark);
+    wr32(S.wdt_bite, bite);
+    wr32(S.wdt_en, 1);
     return 1;
 }
 
@@ -460,7 +466,7 @@ static void final(u32 reason)
         }
         aux(AUX_TICKS, tick + 1);
         if (S.kpss)
-            aux(AUX_WDT_STS_NOW, rd32(S.kpss + KPSS_WDT_STS));
+            aux(AUX_WDT_STS_NOW, rd32(S.wdt_sts));
         trace(ST_TICK, tick, mode);
         tick++;
         if (!reported && S.ms - start >= H(H_FINAL_WAIT_MS)) {
@@ -702,7 +708,20 @@ void payload_main(u32 base, u32 cpsr, u32 sctlr, u32 mem_size)
     flags = H(H_FLAGS);
     kpss = S.kpss = H(H_KPSS_BASE);
     if (kpss) {
-        sts = rd32(kpss + KPSS_WDT_STS);
+        if (flags & F_WDT_KPSS_LAYOUT) {
+            S.wdt_rst = kpss + KPSS8974_WDT_RST;
+            S.wdt_en = kpss + KPSS8974_WDT_EN;
+            S.wdt_sts = kpss + KPSS8974_WDT_STS;
+            S.wdt_bark = kpss + KPSS8974_WDT_BARK;
+            S.wdt_bite = kpss + KPSS8974_WDT_BITE;
+        } else {
+            S.wdt_rst = kpss + APCS_WDT_RST;
+            S.wdt_en = kpss + APCS_WDT_EN;
+            S.wdt_sts = kpss + APCS_WDT_STS;
+            S.wdt_bark = kpss + APCS_WDT_BARK;
+            S.wdt_bite = kpss + APCS_WDT_BITE;
+        }
+        sts = rd32(S.wdt_sts);
         if (flags & F_WDT_PET)
             wdt_pet();                          /* first thing: from here the bark is 50 s away */
     }
@@ -720,13 +739,15 @@ void payload_main(u32 base, u32 cpsr, u32 sctlr, u32 mem_size)
     for (i = 0; i < RT_WORDS; i++)
         aux(AUX_RT_WORDS + i, H(H_RT_WORDS + 4 * i));
     if (kpss) {
-        aux(AUX_WDT_EN, rd32(kpss + KPSS_WDT_EN));
+        aux(AUX_WDT_EN, rd32(S.wdt_en));
         aux(AUX_WDT_STS, sts);
-        aux(AUX_WDT_BARK, rd32(kpss + KPSS_WDT_BARK));
-        aux(AUX_WDT_BITE, rd32(kpss + KPSS_WDT_BITE));
-        aux(AUX_WDT_88, rd32(kpss + KPSS_UNK88));
-        aux(AUX_DGT_EN, rd32(kpss + KPSS_DGT_EN));
-        aux(AUX_DGT_MATCH, rd32(kpss + KPSS_DGT_MATCH));
+        aux(AUX_WDT_BARK, rd32(S.wdt_bark));
+        aux(AUX_WDT_BITE, rd32(S.wdt_bite));
+        if (!(flags & F_WDT_KPSS_LAYOUT)) {
+            aux(AUX_WDT_88, rd32(kpss + KPSS_UNK88));
+            aux(AUX_DGT_EN, rd32(kpss + KPSS_DGT_EN));
+            aux(AUX_DGT_MATCH, rd32(kpss + KPSS_DGT_MATCH));
+        }
     }
     aux(AUX_PERIOD, S.period);
     aux(AUX_TMR_STATE, S.tstate);

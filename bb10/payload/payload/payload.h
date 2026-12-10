@@ -109,23 +109,45 @@
                                       words W_LOADER_FIRST..W_LOADER_LAST. Done with the caches off,
                                       so it does not depend on the loader's own clearing having
                                       reached RAM */
-#define F_KNOWN_MASK 0x07F
+#define F_KNOWN_MASK 0x17F
+#define F_WDT_KPSS_LAYOUT 0x100    /* use the compact kpss watchdog register offsets (MSM8974) instead of
+                                      the apcs_tmr offsets (MSM8960). Only the watchdog; the DGT timer is
+                                      not available through this block on MSM8974 */
 #define F_TZ_PET 0x080             /* version 2 only: pet the TrustZone secure watchdog during the hold with
                                       the tokens of the loader's table (H_TZ_*, TZ_TAB_*) */
-#define TZ_KNOWN_MASK 0x0FF        /* F_KNOWN_MASK of a version 2 template */
+#define TZ_KNOWN_MASK 0x1FF        /* F_KNOWN_MASK of a version 2 template */
 
-/* ---- KPSS timer block (CPU0 alias) of the MSM8960: timer and AP watchdog register offsets. */
+/* ---- KPSS timer and AP watchdog register offsets.
+ *
+ * MSM8960 (Classic): timer (DGT) and watchdog share one block at 0x0208A000, layout "apcs_tmr".
+ * MSM8974 (Passport): watchdog alone at 0xF9017000, layout "kpss" (compact offsets).
+ * The timer on MSM8974 is a separate block at 0xF9020000 with a different interface;
+ * the payload does not use it yet (it falls back to TMR_DEAD and runs without timestamps).
+ *
+ * When F_WDT_KPSS_LAYOUT is set the payload uses the kpss offsets for the watchdog registers.
+ * The DGT offsets are only used when F_WDT_KPSS_LAYOUT is clear (the MSM8960 combined block).
+ */
+
+/* MSM8960 combined block ("apcs_tmr" layout in the Linux qcom-wdt driver). */
 #define KPSS_BASE 0x0208A000
 #define KPSS_UNK00 0x00       /* BlackBerry writes 0x10 before EN <- 0; meaning unknown */
 #define KPSS_DGT_MATCH 0x24
 #define KPSS_DGT_COUNT 0x28
 #define KPSS_DGT_EN 0x2C
-#define KPSS_WDT_RST 0x38
-#define KPSS_WDT_EN 0x40
-#define KPSS_WDT_STS 0x44
-#define KPSS_WDT_BARK 0x4C
-#define KPSS_WDT_BITE 0x5C
+#define APCS_WDT_RST 0x38
+#define APCS_WDT_EN 0x40
+#define APCS_WDT_STS 0x44
+#define APCS_WDT_BARK 0x4C
+#define APCS_WDT_BITE 0x5C
 #define KPSS_UNK88 0x88       /* BlackBerry tests bit 24 */
+
+/* MSM8974 watchdog-only block ("kpss" layout in the Linux qcom-wdt driver). */
+#define KPSS8974_BASE 0xF9017000
+#define KPSS8974_WDT_RST 0x04
+#define KPSS8974_WDT_EN 0x08
+#define KPSS8974_WDT_STS 0x0C
+#define KPSS8974_WDT_BARK 0x10
+#define KPSS8974_WDT_BITE 0x14
 
 /* ---- trace: word channel (one 4 KiB page, 1024 words). Not the Linux breadcrumb page: the
  * kernel has its own page and the payload never writes that one. */

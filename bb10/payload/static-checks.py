@@ -38,6 +38,7 @@ FORBIDDEN_PAGES = [                      # no 32-bit value at any byte offset ma
     (0xBF1F6000, 0xBF1F7FFF, "reset_info page and preservedmem TOC"),
 ]
 KPSS = (0x0208A000, 0x0208AFFF)
+KPSS8974 = (0xF9017000, 0xF9017FFF)
 PCREL = {"R_ARM_CALL", "R_ARM_JUMP24", "R_ARM_REL32", "R_ARM_PREL31", "R_ARM_NONE"}
 ABS_OK = {"R_ARM_ABS32", "R_ARM_MOVW_ABS_NC", "R_ARM_MOVT_ABS"}
 SIZE_SYMBOLS = {"__payload_file_size", "__payload_mem_size"}
@@ -223,7 +224,7 @@ def main():
     def allowed(value):
         if value < 0x10000 or value >= 0xFFFF0000:           # small numbers and pc-relative offsets
             return "small"
-        if KPSS[0] <= value <= KPSS[1]:
+        if KPSS[0] <= value <= KPSS[1] or KPSS8974[0] <= value <= KPSS8974[1]:
             return "KPSS timer block"
         if value & 0xFFFFFF00 == defs["PAYLOAD_CODE"]:
             return "trace code"
@@ -289,7 +290,7 @@ def main():
     check(not refused, "check: constants: constants >= 0x10000 in the code: %d, all on the allow list (%s)%s"
          % (len(big), ", ".join(sorted(set(why for *_, why in big if why))),
             "" if not refused else "; NOT ALLOWED: " + ", ".join("0x%08x@0x%x" % (v, a) for a, v in refused[:6])))
-    check(kpss == [0x0208A000], "check: device-address: the only device address constant is 0x0208A000 (found %s); offsets are added at run time"
+    check(kpss == [0x0208A000, 0xF9017000], "check: device-address: the device address constants are 0x0208A000 and 0xF9017000 (found %s); offsets are added at run time"
          % [hex(v) for v in kpss])
     hits = []
     for offset in range(0, len(image) - 3):
