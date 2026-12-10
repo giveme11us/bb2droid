@@ -73,6 +73,8 @@ RING_HALVES, RING_LEN = _policy["RING_HALVES"], _policy["RING_LEN"]
 RING_MAGIC_ACTIVE = 0xBEEFEEEE
 SCM_WINDOWS, SCM_DENY = _policy["SCM_WINDOWS"], _policy["SCM_DENY"]
 BLOB_FLOOR = _policy["BLOB_FLOOR"]
+DEV_KPSS_BASE = _policy["KPSS_BASE"]
+DEV_KPSS_FLAGS = _policy["KPSS_FLAGS"]
 LINUX_BANKS = _policy["LINUX_BANKS"]          # the memory banks the Linux kernel is given (ATAG_MEM)
 TZ_PERIOD_MIN_MS = 10000
 # layout of the preserved-memory object shared with the loader and the kernel: offsets from --pmem-base
@@ -624,7 +626,7 @@ def command_decode(args):
 # ------------------------------------------------------------------ presets and the command line
 
 def base_config():
-    return dict(flags=0, kpss_base=D["KPSS_BASE"], ticks_per_ms=6750, timer_period=0, iter_cap_per_ms=400000,
+    return dict(flags=DEV_KPSS_FLAGS, kpss_base=DEV_KPSS_BASE, ticks_per_ms=6750, timer_period=0, iter_cap_per_ms=400000,
                 stuck_limit=100000, words_pa=0, words_len=0, log_pa=0, log_len=0, ring_pa=0, ring_len=0,
                 ring_magic=RING_MAGIC_ACTIVE, ring_budget=2048, ring_every=1, hold_period_ms=1000, hold_count=3,
                 hold_record_every=1, final_tick_ms=1000, final_wait_ms=90000, final_ring_every=10,
@@ -664,7 +666,9 @@ def number(text):
 
 def build_config(args):
     cfg = base_config()
-    cfg.update(PRESETS[args.preset])
+    preset = dict(PRESETS[args.preset])
+    preset["flags"] = cfg["flags"] | preset.get("flags", 0)  # merge device flags with preset flags
+    cfg.update(preset)
     if args.pmem_base is not None:
         cfg["pmem_base"] = args.pmem_base
         cfg["words_pa"], cfg["words_len"] = args.pmem_base + PMEM_WORDS[0], PMEM_WORDS[1]
@@ -860,9 +864,15 @@ def selftest():
           c_words("DEV_RAM_LO") + c_words("DEV_RAM_LAST") == [RAM_LO, RAM_LAST],
           "device profile: preserved-memory tail, blob floor, timer block and RAM window agree with the C header")
 
+    def apply_preset(cfg, preset_name):
+        """Apply a preset, merging its flags with the base device flags."""
+        preset = dict(PRESETS[preset_name])
+        preset["flags"] = cfg["flags"] | preset.get("flags", 0)
+        cfg.update(preset)
+
     def refused(change, text, needle=None, template=None):
         cfg = base_config()
-        cfg.update(PRESETS["hold"])
+        apply_preset(cfg, "hold")
         cfg.update(_test_place)
         cfg.update(change)
         try:
@@ -878,7 +888,7 @@ def selftest():
     for label, template in templates:
         for preset in ("hold", "hold-quick", "hold-long"):
             cfg = base_config()
-            cfg.update(PRESETS[preset])
+            apply_preset(cfg, preset)
             cfg.update(_test_place)
             blob, deny, targets = make_blob(template, cfg)
             check(len(blob) == len(template) and blob[D["PAYLOAD_HDR_SIZE"]:] == template[D["PAYLOAD_HDR_SIZE"]:],
@@ -933,7 +943,7 @@ def selftest():
                     check("policy" in str(error), "%s/%s: %s caught (%s)" % (label, preset, text, error))
         # the boot preset's shape: two segments and the entry
         cfg = base_config()
-        cfg.update(PRESETS["kernel"])
+        apply_preset(cfg, "kernel")
         zimage, atags = bytes(range(256)) * 37 + b"\x01\x02\x03", bytes(64)
         cfg.update(_test_place,
                    segs=[(0x92000000, zimage), (0x90000100, atags)])

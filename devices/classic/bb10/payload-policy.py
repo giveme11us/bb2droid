@@ -30,4 +30,6 @@ RING_LEN = 0x4000
 SCM_WINDOWS = [(0x81CC5000, 0x86432FFF), (0x8EC00000, 0x8F6FFFFF), (0x8F800000, 0x8FAFFFFF)]
 SCM_DENY = 1                                  # index in HARD_DENY of the range those windows are cut out of
 BLOB_FLOOR = 0x8FE00000                        # lowest address the blob may be placed at (matches DEV_BLOB_FLOOR)
+KPSS_BASE = 0x0208A000                         # watchdog block (MSM8960 apcs_tmr layout)
+KPSS_FLAGS = 0                                 # no extra flags needed for MSM8960
 LINUX_BANKS = [(0x90000000, 0xBF0FFFFF), (0xC0000000, 0xFFFFFFFF)]   # the two memory banks the Linux kernel is given (ATAG_MEM)

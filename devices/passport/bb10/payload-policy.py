@@ -42,6 +42,8 @@ RING_LEN = 0x4000
 SCM_WINDOWS = [(0x01400000, 0x059B4FFF), (0x0FF00000, 0x100C5E1F)]
 SCM_DENY = 2    # index in HARD_DENY that covers the region the SCM windows are carved from
 BLOB_FLOOR = 0x0FF00000  # lowest address the blob may be placed at (matches DEV_BLOB_FLOOR)
+KPSS_BASE = 0xF9017000   # watchdog block (MSM8974 kpss layout)
+KPSS_FLAGS = 0x100        # F_WDT_KPSS_LAYOUT: compact watchdog register offsets
 # The two memory banks given to the Linux kernel (ATAG_MEM).
 # Low bank: after the QNX image (IFS ends at 0x118501FF), leave margin, start at 0x12000000.
 # High bank: the entire second bank.
