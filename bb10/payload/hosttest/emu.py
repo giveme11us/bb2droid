@@ -8,14 +8,17 @@
 
 What runs is out/payload.bin itself, turned into blobs by make-payload.py (and, for the
 refusal tests, edited by hand with a recomputed checksum). The machine: one Cortex-A15, MMU off,
-only the pages a test needs are mapped, a model of the KPSS timer block (DGT counter and the
-watchdog) behind memory hooks. Every write the payload makes is checked against the list of
+only the pages a test needs are mapped, a model of the watchdog register block behind memory
+hooks: the MSM8960 combined block ("apcs_tmr" layout: DGT counter and watchdog, the Classic) or the
+MSM8974 watchdog-only block ("kpss" layout, F_WDT_KPSS_LAYOUT, the Passport). Every write the payload makes is checked against the list of
 places that test allows; anything else is a failure.
 
 Limits, all of them: Unicorn is not a Krait and there is no TrustZone, no FIQ, no cache, no
 second core and no real watchdog. The watchdog model bites `bite` after the last pet and nothing
 else; what the device does at the bark (TrustZone) is not modelled. Time is the model's: every
-read of the DGT count advances it by a fixed step. A pass says the logic of the code is what the
+read of the DGT count advances it by a fixed step. The MSM8974 block has no counter: there every
+basic block of code advances model time by a fixed step instead, and a read of any offset that is
+not one of its watchdog registers is a failure (it reads 0). A pass says the logic of the code is what the
 contract says. It says nothing about the phone.
 
 The version 2 template (TrustZone pet, presets hold-tzpet and hold-tzpet-long) runs against a stand-in for TrustZone
@@ -38,14 +41,39 @@ sys.dont_write_bytecode = True      # no __pycache__ next to make-payload.py
 _spec = importlib.util.spec_from_file_location("make_payload", os.path.join(os.path.dirname(HERE), "make-payload.py"))
 mk = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(mk)
-from unicorn import (UC_ARCH_ARM, UC_HOOK_CODE, UC_HOOK_INTR, UC_HOOK_MEM_FETCH_UNMAPPED, UC_HOOK_MEM_READ,   # noqa: E402
+from unicorn import (UC_ARCH_ARM, UC_HOOK_BLOCK, UC_HOOK_CODE, UC_HOOK_INTR, UC_HOOK_MEM_FETCH_UNMAPPED, UC_HOOK_MEM_READ,   # noqa: E402
                      UC_HOOK_MEM_READ_UNMAPPED, UC_HOOK_MEM_WRITE, UC_HOOK_MEM_WRITE_UNMAPPED,
                      UC_MODE_ARM, UC_PROT_ALL, Uc, UcError)
 from unicorn.arm_const import (UC_ARM_REG_CP_REG, UC_ARM_REG_CPSR, UC_ARM_REG_LR, UC_ARM_REG_PC,  # noqa: E402
                                UC_ARM_REG_R0, UC_ARM_REG_SP, UC_ARM_REG_SPSR, UC_CPU_ARM_CORTEX_A15)
 
 D = mk.D
-KPSS = D["KPSS_BASE"]
+
+
+class Layout:
+    """One watchdog register block: its base and the offsets the payload may touch there."""
+
+    def __init__(self, name, base, prefix, dgt):
+        self.name, self.base, self.dgt = name, base, dgt
+        self.rst, self.en, self.sts, self.bark, self.bite = (D["%s_WDT_%s" % (prefix, reg)] for reg in ("RST", "EN", "STS", "BARK", "BITE"))
+        self.flag = 0 if dgt else D["F_WDT_KPSS_LAYOUT"]
+        self.reads = {self.en, self.sts, self.bark, self.bite}
+        if dgt:                         # MSM8960 only: DGT timer, the unknown words BlackBerry uses
+            self.reads |= {D["KPSS_DGT_MATCH"], D["KPSS_DGT_COUNT"], D["KPSS_DGT_EN"], D["KPSS_UNK88"]}
+
+    def pets(self, count):
+        return [(self.rst, 1)] * count
+
+    def sequence(self, bark, bite):
+        """BlackBerry's reprogramming order; [+0] <- 0x10 exists on the MSM8960 block only."""
+        return ([(D["KPSS_UNK00"], 0x10)] if self.dgt else []) + \
+            [(self.en, 0), (self.rst, 1), (self.bark, bark), (self.bite, bite), (self.en, 1)]
+
+
+MSM8960 = Layout("MSM8960 apcs_tmr", D["KPSS_BASE"], "APCS", True)
+MSM8974 = Layout("MSM8974 kpss", D["KPSS8974_BASE"], "KPSS8974", False)
+KPSS = MSM8960.base
+BLOCK_US = 1.0                      # MSM8974 model: microseconds of model time per basic block
 DGT_HZ = 6749799                    # rate of the KPSS DGT counter on the phone
 MS = DGT_HZ / 1000.0
 STOCK_MATCH = 0x2327E
@@ -120,8 +148,9 @@ class Machine:
     def __init__(self, blob, base, allow=None, step_ms=1.0, dgt_en=3, match=STOCK_MATCH, dgt_start=1234,
                  bark=STOCK_BARK, bite=STOCK_BITE, wdt_on=True, cpsr=CPSR_DEVICE, sctlr=SCTLR_OFF,
                  jitter=None, freeze_at_ms=None, stall=None, flutter=False, ring=None, sources=(),
-                 table=None, scm=None, tz="accept", tz_interrupts=0, scm_rom=False):
+                 table=None, scm=None, tz="accept", tz_interrupts=0, scm_rom=False, layout=MSM8960):
         self.blob, self.base = blob, base
+        self.layout, self.kpss = layout, layout.base
         self.file_size, self.mem_size = mk.get(blob, D["H_FILE_SIZE"]), mk.get(blob, D["H_MEM_SIZE"])
         self.uc = uc = Uc(UC_ARCH_ARM, UC_MODE_ARM)
         uc.ctl_set_cpu_model(UC_CPU_ARM_CORTEX_A15)
@@ -163,7 +192,7 @@ class Machine:
                 uc.hook_add(UC_HOOK_MEM_READ, lambda uc, access, address, size, value, user:
                             uc.mem_write(scm + 0xC, struct.pack("<I", 0x0003F802)), begin=scm + 0xC, end=scm + 0xF)
         uc.hook_add(UC_HOOK_INTR, self.on_intr)
-        self.map(KPSS, 0x1000)
+        self.map(self.kpss, 0x1000)
         self.snap = {}
         for address, size, name in TRAPS:
             self.map(address, size, fill=0x5A)
@@ -200,7 +229,9 @@ class Machine:
         uc.reg_write(UC_ARM_REG_SP, 0x00000BAD)
         uc.reg_write(UC_ARM_REG_LR, 0x00000BAD)
         uc.hook_add(UC_HOOK_MEM_WRITE, self.on_write)
-        uc.hook_add(UC_HOOK_MEM_READ, self.on_kpss_read, begin=KPSS, end=KPSS + 0xFFF)
+        uc.hook_add(UC_HOOK_MEM_READ, self.on_kpss_read, begin=self.kpss, end=self.kpss + 0xFFF)
+        if not layout.dgt:              # no counter to read: time passes with the code that runs
+            uc.hook_add(UC_HOOK_BLOCK, self.on_block)
         uc.hook_add(UC_HOOK_MEM_READ_UNMAPPED | UC_HOOK_MEM_WRITE_UNMAPPED | UC_HOOK_MEM_FETCH_UNMAPPED, self.on_unmapped)
         # every `b .` / `bne .` of the code is a place the payload may stop for good
         self.spin = None
@@ -232,13 +263,15 @@ class Machine:
     def now_ms(self):
         return self.t / MS
 
-    # ---- the KPSS model
+    # ---- the register block model
     def set_regs(self):
-        regs = {D["KPSS_DGT_MATCH"]: self.match, D["KPSS_DGT_EN"]: self.dgt_en, D["KPSS_WDT_EN"]: 0,   # EN reads 0 on the device
-                D["KPSS_WDT_STS"]: 0x00012345, D["KPSS_WDT_BARK"]: self.bark, D["KPSS_WDT_BITE"]: self.bite,
-                D["KPSS_UNK88"]: 0x01000303, D["KPSS_UNK00"]: 0, 0x48: 0x0A}
+        L = self.layout
+        regs = {L.en: 0, L.sts: 0x00012345, L.bark: self.bark, L.bite: self.bite}   # EN reads 0 on the device
+        if L.dgt:
+            regs.update({D["KPSS_DGT_MATCH"]: self.match, D["KPSS_DGT_EN"]: self.dgt_en,
+                         D["KPSS_UNK88"]: 0x01000303, D["KPSS_UNK00"]: 0, 0x48: 0x0A})
         for offset, value in regs.items():
-            self.uc.mem_write(KPSS + offset, struct.pack("<I", value))
+            self.uc.mem_write(self.kpss + offset, struct.pack("<I", value))
 
     def count(self):
         if self.frozen_value is not None:
@@ -312,13 +345,17 @@ class Machine:
             uc.mem_write(r[2] + D["TZ_BUF_STATUS"], struct.pack("<I", 0 if good else 0xFFFFFFF7))
         uc.reg_write(UC_ARM_REG_R0, 0)
 
+    def on_block(self, uc, address, size, user):
+        if self.stopped is None:
+            self.t += BLOCK_US * MS / 1000
+            self.watchdog()
+
     def on_kpss_read(self, uc, access, address, size, value, user):
-        offset = address - KPSS
+        offset = address - self.kpss
         self.kpss_reads += 1
-        if size != 4 or offset not in (D["KPSS_DGT_MATCH"], D["KPSS_DGT_COUNT"], D["KPSS_DGT_EN"], D["KPSS_WDT_EN"],
-                                       D["KPSS_WDT_STS"], D["KPSS_WDT_BARK"], D["KPSS_WDT_BITE"], D["KPSS_UNK88"]):
-            self.violations.append("KPSS read at +0x%x size %d" % (offset, size))
-        if offset == D["KPSS_DGT_COUNT"]:
+        if size != 4 or offset not in self.layout.reads:
+            self.violations.append("%s read at +0x%x size %d" % (self.layout.name, offset, size))
+        if self.layout.dgt and offset == D["KPSS_DGT_COUNT"]:
             self.count_reads += 1
             step = self.step if self.jitter is None else self.jitter.uniform(0.05, 5.0) * MS
             if self.stall and self.stall[0] == self.count_reads:
@@ -349,25 +386,26 @@ class Machine:
             else:
                 self.violations.append("write into the blob's own image at +0x%x" % (address - base))
             return
-        if KPSS <= address < KPSS + 0x1000:
-            offset = address - KPSS
+        if self.kpss <= address < self.kpss + 0x1000:
+            L = self.layout
+            offset = address - self.kpss
             self.wdt_writes.append((offset, value, self.now_ms()))
             if size != 4:
-                self.violations.append("KPSS write of size %d" % size)
-            if offset == D["KPSS_WDT_RST"] and value == 1:
+                self.violations.append("%s write of size %d" % (L.name, size))
+            if offset == L.rst and value == 1:
                 self.last_pet, self.barked = self.t, False
                 self.pets.append(self.now_ms())
-            elif offset == D["KPSS_WDT_EN"] and value in (0, 1):
+            elif offset == L.en and value in (0, 1):
                 self.wdt_on = bool(value)
                 self.last_pet = self.t
-            elif offset == D["KPSS_WDT_BARK"]:
+            elif offset == L.bark:
                 self.bark = value
-            elif offset == D["KPSS_WDT_BITE"]:
+            elif offset == L.bite:
                 self.bite = value
-            elif offset == D["KPSS_UNK00"] and value == 0x10:
+            elif L.dgt and offset == D["KPSS_UNK00"] and value == 0x10:
                 pass
             else:
-                self.violations.append("KPSS write +0x%x <- 0x%x" % (offset, value))
+                self.violations.append("%s write +0x%x <- 0x%x" % (L.name, offset, value))
             return
         if self.ring is not None and self.ring <= address < self.ring + 0x4000:
             offset = address - self.ring
@@ -530,7 +568,7 @@ def test_hold(template):
         check(len(m.pets) == 4 and m.pets[0] < 1 and pets_ok(m, 1000, 12),
               "%s: 4 pets, the first at entry, then one per second of model time (%s)" % (label, ["%.1f" % p for p in m.pets]))
         clock_ok(m, label, 4)       # 1 ms of rounding + 0.003 % (6750 ticks/ms against 6749.799) of 58 s
-        check([w[:2] for w in m.wdt_writes] == [(D["KPSS_WDT_RST"], 1)] * 4,
+        check([w[:2] for w in m.wdt_writes] == MSM8960.pets(4),
               "%s: the only register writes are 4 x RST<-1 (%s)" % (label, [(hex(o), v) for o, v, _ in m.wdt_writes]))
         events = dict(m.events)
         check(near(events.get("bark", 0) - m.pets[-1], 49990, 5) and near(events.get("bite", 0) - m.pets[-1], 54990, 5),
@@ -612,14 +650,13 @@ def test_no_channels(template):
 
 
 def test_quick_bite(template):
-    sequence = [(D["KPSS_UNK00"], 0x10), (D["KPSS_WDT_EN"], 0), (D["KPSS_WDT_RST"], 1), (D["KPSS_WDT_BARK"], mk.BB_BARK),
-                (D["KPSS_WDT_BITE"], mk.BB_BITE), (D["KPSS_WDT_EN"], 1)]
+    sequence = MSM8960.sequence(mk.BB_BARK, mk.BB_BITE)
     m = Machine(make(template, config("hold-quick")), BASE_A, step_ms=0.25).run()
     clean(m, "hold-quick")
     stages = m.stages()
     check(stages[:10] == ["ENTER", "PET0", "VECTORS", "HOLD", "BEAT", "BEAT", "BEAT", "HOLD_END", "FINAL", "REPROG"],
           "hold-quick: REPROG follows FINAL (%s)" % stages[8:12])
-    check([w[:2] for w in m.wdt_writes] == [(D["KPSS_WDT_RST"], 1)] * 4 + sequence,
+    check([w[:2] for w in m.wdt_writes] == MSM8960.pets(4) + sequence,
           "hold-quick: 4 pets, then BlackBerry's order [+0]<-0x10, EN<-0, RST<-1, BARK, BITE, EN<-1")
     start = m.wdt_writes[-1][2]
     check(m.stopped == "bite" and near(m.now_ms() - start, 1000.0 * mk.BB_BITE / 32768, 2) and "bark" not in dict(m.events),
@@ -631,7 +668,7 @@ def test_quick_bite(template):
     at = stages.index("NOBITE") if "NOBITE" in stages else -1
     check(at > 0 and stages[at + 1] == "FALLBACK" and stages[9:at] == ["TICK"] * 5 and stages.count("FALLBACK") == 1,
           "fallback: 5 ticks, NOBITE, FALLBACK once (%s)" % stages[9:at + 3])
-    check([w[:2] for w in m.wdt_writes] == [(D["KPSS_WDT_RST"], 1)] * 4 + sequence and m.stopped == "bite" and
+    check([w[:2] for w in m.wdt_writes] == MSM8960.pets(4) + sequence and m.stopped == "bite" and
           near(m.now_ms() - m.wdt_writes[-1][2], 250, 3), "fallback: the sequence is written once and bites 250 ms later")
     check(5000 <= m.lines()[at][3] <= 5020, "fallback: NOBITE value = ms since FINAL (%d)" % m.lines()[at][3])
     # the preset default: NOBITE 90 s after the last pet
@@ -849,7 +886,7 @@ def test_relocation(template):
               "%s: jump to 0x92000000 with r0=0 r1=4960 r2=0x90000100 (r3=0, lr=0)" % label)
         check(jump.get("cpsr", 0) & 0x1BF == 0x193 and not jump.get("sctlr", 1) & 5,
               "%s: at the entry: SVC mode, ARM state, A and I masked, MMU and D-cache off (cpsr 0x%x)" % (label, jump.get("cpsr", 0)))
-        check([w[:2] for w in m.wdt_writes] == [(D["KPSS_WDT_RST"], 1)] * 3,
+        check([w[:2] for w in m.wdt_writes] == MSM8960.pets(3),
               "%s: pets at entry, after the copy and right before the jump; no other register write" % label)
         check(m.aux("AUX_SEG_SUM") == mk.segment_sum(zimage) and m.word(D["AUX_SEG_SUM"] + 1) == mk.segment_sum(atags) and
               m.lines()[6][3] == len(zimage) + len(atags), "%s: checksums of the copies and the byte count are in the trace" % label)
@@ -873,8 +910,7 @@ def test_relocation(template):
     m.watch_entry(0x92000000)
     m.run()
     check(m.stopped == "jump" and [w[:2] for w in m.wdt_writes][2:] ==
-          [(D["KPSS_UNK00"], 0x10), (D["KPSS_WDT_EN"], 0), (D["KPSS_WDT_RST"], 1), (D["KPSS_WDT_BARK"], 80 * 32768),
-           (D["KPSS_WDT_BITE"], 20 * 32768), (D["KPSS_WDT_EN"], 1)] and not m.violations,
+          MSM8960.sequence(80 * 32768, 20 * 32768) and not m.violations,
           "jump with F_WDT_JUMP_REPROGRAM: the bite-first sequence (20 s) is written before the jump")
     # refusals: nothing is copied, no jump, the watchdog ends it
     good_sources = [(0xA0000000, zimage)]
@@ -935,6 +971,63 @@ def test_relocation(template):
           m.stages()[4:] == ["HOLD_END", "RELOC_CHECK", "RELOC_COPY", "RELOC_OK", "JUMP"], "entry without segments: jump with the header's registers")
 
 
+def kpss8974(preset, **changes):
+    """A preset for the MSM8974 watchdog-only block: its base and F_WDT_KPSS_LAYOUT."""
+    cfg = config(preset, kpss_base=MSM8974.base, **changes)
+    cfg["flags"] |= MSM8974.flag
+    return cfg
+
+
+def test_kpss8974(template):
+    """F_WDT_KPSS_LAYOUT: the watchdog at the MSM8974 offsets, on a block that has no DGT counter."""
+    L = MSM8974
+    # the base and the flag go together; either one alone stops the payload at the header check
+    good = make(template, kpss8974("hold"))
+    m = Machine(edit(good, {"H_FLAGS": mk.get(good, D["H_FLAGS"]) & ~L.flag}), BASE_A, allow=[], layout=L).run(seconds=30)
+    spin_only(m, "kpss8974 refuse: MSM8974 block without F_WDT_KPSS_LAYOUT")
+    m = Machine(edit(make(template, config("hold")), {"H_FLAGS": config("hold")["flags"] | L.flag}), BASE_A, allow=[]).run(seconds=30)
+    spin_only(m, "kpss8974 refuse: F_WDT_KPSS_LAYOUT with the MSM8960 block")
+    # preset hold: the pet at entry goes to the MSM8974 RST; with no counter there is no clock, so no hold
+    for label, base in (("hold-kpss8974@0x%08x" % BASE_A, BASE_A), ("hold-kpss8974@0x%08x" % BASE_B, BASE_B)):
+        cfg = kpss8974("hold")
+        m = Machine(make(template, cfg), base, layout=L).run(seconds=60)
+        clean(m, label)
+        stages, lines = m.stages(), m.lines()
+        check(m.stopped == "spin" and stages == ["ENTER", "PET0", "VECTORS", "E_TIMER", "HOLD", "BEAT", "HOLD_END", "FINAL", "E_TIMER"] and
+              lines[3][3] != 0 and lines[3][3] == m.aux("AUX_TMR_STATE") and lines[7][3] == D["FIN_TIMER"],
+              "%s: no clock on this block: E_TIMER, FINAL(FIN_TIMER), spin (%s)" % (label, stages))
+        check([w[:2] for w in m.wdt_writes] == L.pets(1) and len(m.pets) == 1 and m.pets[0] < 10,   # model time runs from the first block
+              "%s: one pet at entry, RST at +0x%x; nothing else written to the block (%s)"
+              % (label, L.rst, [(hex(o), v) for o, v, _ in m.wdt_writes]))
+        check(m.aux("AUX_WDT_BARK") == STOCK_BARK and m.aux("AUX_WDT_BITE") == STOCK_BITE and m.aux("AUX_WDT_EN") == 0 and
+              m.aux("AUX_WDT_STS") == 0x12345 and m.aux("AUX_FLAGS") == cfg["flags"],
+              "%s: EN, STS, BARK and BITE read back from the MSM8974 offsets into the trace" % label)
+        check(m.aux("AUX_WDT_88") == 0 and m.aux("AUX_DGT_EN") == 0 and m.aux("AUX_DGT_MATCH") == 0,
+              "%s: the MSM8960-only words (+0x88, DGT EN, DGT MATCH) are not in the trace" % label)
+    # preset hold-quick: the quick-bite sequence needs no clock; MSM8974 order, no [+0] <- 0x10
+    m = Machine(make(template, kpss8974("hold-quick")), BASE_A, layout=L).run(seconds=60)
+    clean(m, "hold-quick-kpss8974")
+    check(m.stopped == "spin" and m.stages()[-2:] == ["E_TIMER", "REPROG"] and
+          [w[:2] for w in m.wdt_writes] == L.pets(1) + L.sequence(mk.BB_BARK, mk.BB_BITE) and
+          m.wdt_on and m.bark == mk.BB_BARK and m.bite == mk.BB_BITE,
+          "hold-quick-kpss8974: one pet, then EN<-0, RST<-1, BARK, BITE, EN<-1 at the MSM8974 offsets (%s)"
+          % [(hex(o), v) for o, v, _ in m.wdt_writes])
+    # kernel with F_WDT_JUMP_REPROGRAM: no hold, so no clock is needed; pets and the sequence before the jump
+    atags = bytes(random.Random(9).getrandbits(8) for _ in range(148))
+    sources = [(0xA0000000, atags)]
+    cfg = kpss8974("kernel", segs=[(0x92000000, atags)], entry_pa=0x92000000, jump_wdt_bite=20 * 32768, jump_wdt_bark=80 * 32768)
+    cfg["flags"] = (cfg["flags"] | D["F_WDT_JUMP_REPROGRAM"]) & ~D["F_WDT_JUMP_PET"]
+    m = Machine(make(template, cfg, seg_src=[0xA0000000]), BASE_A, sources=sources, layout=L)
+    m.watch_entry(0x92000000)
+    m.run(seconds=60)
+    clean(m, "kernel-kpss8974")
+    check(m.stopped == "jump" and m.stages()[-4:] == ["RELOC_CHECK", "RELOC_COPY", "RELOC_OK", "JUMP"] and
+          bytes(m.uc.mem_read(0x92000000, len(atags))) == atags and
+          [w[:2] for w in m.wdt_writes] == L.pets(2) + L.sequence(80 * 32768, 20 * 32768),
+          "kernel-kpss8974: copy, pets at entry and after the copy, the bite-first sequence (20 s) at the MSM8974 offsets, jump (%s)"
+          % [(hex(o), v) for o, v, _ in m.wdt_writes])
+
+
 def test_hold_long(template):
     """Preset hold-long: pet every 10 s for 30 min of model time, a record every minute, then the stock watchdog."""
     cfg = config("hold-long", ring_pa=RING, ring_len=0x4000)
@@ -949,7 +1042,7 @@ def test_hold_long(template):
     clock_ok(m, "hold-long", 80)              # 6750 ticks/ms against 6749.799: 0.003 %, 55 ms in 31 min
     check(1800000 <= m.pets[-1] <= 1800000 + 180 * 80 and near(m.now_ms() - m.pets[-1], 54990, 10),
           "hold-long: last pet at %.1f s of model time, bite %.2f s later" % (m.pets[-1] / 1000, (m.now_ms() - m.pets[-1]) / 1000))
-    check([w[:2] for w in m.wdt_writes] == [(D["KPSS_WDT_RST"], 1)] * 181, "hold-long: the only register writes are 181 x RST<-1")
+    check([w[:2] for w in m.wdt_writes] == MSM8960.pets(181), "hold-long: the only register writes are 181 x RST<-1")
     records = m.records()
     beats = [r for r in records if r[0] == "BEAT"]
     check([r[3] for r in beats] == list(range(0, 180, 6)) and all(10000 * r[3] <= r[2] <= 10000 * r[3] + 80 * (r[3] + 1) for r in beats) and
@@ -1290,7 +1383,7 @@ def test_tz_refusals(template):
     # a header that makes the window slot a deny range as well, or carries the flag in a version 1 header: nothing runs
     for text, case in (("F_TZ_PET with 8 deny ranges", edit(blob, {"H_NDENY": 8})),
                        ("version 2 code, header says version 1", edit(blob, {"H_VERSION": 1})),
-                       ("unknown flag 0x100", edit(blob, {"H_FLAGS": cfg["flags"] | 0x100}))):
+                       ("F_WDT_KPSS_LAYOUT with the MSM8960 block", edit(blob, {"H_FLAGS": cfg["flags"] | MSM8974.flag}))):
         m = Machine(case, BASE_A, table=tz_table(), scm=SCM_PA).run()
         check(m.stopped == "spin" and not m.smc_calls and not m.scm_writes and not m.pets and m.word(0) == 0x33333333,
               "%s: refused at the header check, nothing written, no smc" % text)
@@ -1323,7 +1416,7 @@ def main():
     path = sys.argv[1] if len(sys.argv) > 1 else mk.DEFAULT_TEMPLATE
     tz_path = sys.argv[2] if len(sys.argv) > 2 else mk.TZ_TEMPLATE
     runs = [(path, [test_hold, test_no_channels, test_quick_bite, test_refuse_to_start, test_ring, test_runtime_refusals,
-                    test_relocation, test_hold_long, test_timer, test_exception, test_tz_v1]),
+                    test_relocation, test_hold_long, test_timer, test_exception, test_kpss8974, test_tz_v1]),
             (tz_path, [test_tz_single_pet, test_tz_pet_series, test_tz_answers, test_tz_refusals])]
     for path, tests in runs:
         template = open(path, "rb").read()

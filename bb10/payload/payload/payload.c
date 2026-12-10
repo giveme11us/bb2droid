@@ -154,7 +154,9 @@ static void time_init(void)
     u32 kpss = S.kpss, enable;
     S.stuck_limit = H(H_STUCK_LIMIT);
     S.cap = H(H_ITER_CAP_PER_MS);
-    if (!kpss) {
+    if (!kpss || (H(H_FLAGS) & F_WDT_KPSS_LAYOUT)) {
+        /* MSM8974 (F_WDT_KPSS_LAYOUT): the DGT timer is not in the watchdog block; the payload
+         * runs without timestamps. MSM8960 with kpss_base=0: same, no block at all. */
         S.tstate = TMR_NONE;
         return;
     }
