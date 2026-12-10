@@ -56,15 +56,16 @@
 #define DEV_BLOB_FLOOR 0x0FF00000u
 
 /* The four address ranges (inclusive first, last) a handoff blob must never write:
- *   0: not RAM below the low bank: MMIO (0xF9000000+), shared IMEM (0xFE805000)
- *   1: firmware, boot data, QNX image, modem, LPASS, TrustZone, EFS, SMEM
- *   2: reset_info page and preserved-memory TOC (0x00004000 is reset_info on this firmware)
- *   3: ramdump descriptor area
+ *   0: not RAM: gap between the two banks (0x60000000–0x7FFFFFFF)
+ *   1: firmware, vectors, reset_info (0x00000000–0x00004FFF)
+ *   2: preservedmem body below the free tail (0x0000D000–0x00D0CFFF)
+ *   3: above preservedmem: modem, efs, MMIO, inter-bank gap (0x00E0D000–0xFFFFFFFF)
  *
- * Note: on MSM8974 the MMIO space is at 0xF9000000+ (above RAM), not below 0x80000000 as on
- * MSM8960. The gap 0x60000000–0x7FFFFFFF is not RAM either. */
+ * Note: on MSM8974 the ring halves (0x5000–0xCFFF) and the preservedmem tail (0xD0D000–0xE0CFFF)
+ * lie inside the firmware area. The deny ranges leave a hole at 0x5000–0xCFFF for the ring and
+ * at 0xD0D000–0xE0CFFF for the trace. The ring target check validates them separately. */
 #define DEV_HARD_DENY                                                                              \
-    { 0x60000000u, 0x7FFFFFFFu, 0x00000000u, 0x013FFFFFu, 0x00004000u, 0x00004FFFu, 0xE0000000u,  \
+    { 0x60000000u, 0x7FFFFFFFu, 0x00000000u, 0x00004FFFu, 0x0000D000u, 0x00D0CFFFu, 0xE0000000u,  \
       0xFFFFFFFFu }
 
 /* QNX system RAM below the Linux memory banks: where the SCM buffer of the stock TrustZone

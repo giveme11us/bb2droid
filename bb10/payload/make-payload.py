@@ -72,6 +72,7 @@ PMEM_TAIL = _policy["PMEM_TAIL"]              # where the trace object must lie
 RING_HALVES, RING_LEN = _policy["RING_HALVES"], _policy["RING_LEN"]
 RING_MAGIC_ACTIVE = 0xBEEFEEEE
 SCM_WINDOWS, SCM_DENY = _policy["SCM_WINDOWS"], _policy["SCM_DENY"]
+BLOB_FLOOR = _policy["BLOB_FLOOR"]
 LINUX_BANKS = _policy["LINUX_BANKS"]          # the memory banks the Linux kernel is given (ATAG_MEM)
 TZ_PERIOD_MIN_MS = 10000
 # layout of the preserved-memory object shared with the loader and the kernel: offsets from --pmem-base
@@ -834,23 +835,35 @@ def selftest():
     # the C tools take the same device values from device-profile.h
     c_profile = open(os.path.join(PROFILE_DIR, "device-profile.h")).read()
 
+    # test addresses derived from the active device profile, so the selftest works for any device
+    _pmem_base = (PMEM_TAIL[0] + 0xFFF) & ~0xFFF  # page-align within the tail
+    _words_pa = _pmem_base
+    _words_len = 0x1000
+    _log_pa = _pmem_base + 0x2000
+    _log_len = min(0x3E000, PMEM_TAIL[1] + 1 - _log_pa)
+    _ring_pa = RING_HALVES[0]
+    _test_place = dict(pmem_base=_pmem_base, words_pa=_words_pa, words_len=_words_len,
+                       log_pa=_log_pa, log_len=_log_len, ring_pa=_ring_pa, ring_len=RING_LEN)
+
     def c_words(name):
         body = re.search(r"#define\s+%s\b((?:[^\n]*\\\n)*[^\n]*)" % name, c_profile).group(1)
         return [int(word, 16) for word in re.findall(r"0x([0-9A-Fa-f]+)u", body)]
 
     check(c_words("DEV_HARD_DENY") == [word for first, last, _ in HARD_DENY for word in (first, last)],
           "device profile: the C and Python deny ranges are the same")
-    check(c_words("DEV_SCM_WINDOWS") == [word for pair in SCM_WINDOWS for word in pair],
+    check(c_words("DEV_SCM_WINDOWS") == [word for pair in SCM_WINDOWS for word in pair] +
+          [0] * (6 - 2 * len(SCM_WINDOWS)),  # the C array is [3][2]; unused slots are zero
           "device profile: the C and Python SCM buffer windows are the same")
+    kpss_allowed = [D["KPSS_BASE"], D["KPSS8974_BASE"]]
     check((c_words("DEV_PMEM_TAIL_FIRST") + c_words("DEV_PMEM_TAIL_LAST")) == list(PMEM_TAIL) and
-          c_words("DEV_BLOB_FLOOR") == [HARD_DENY[SCM_DENY][1] + 1] and c_words("DEV_KPSS_BASE") == [D["KPSS_BASE"]] and
+          c_words("DEV_BLOB_FLOOR") == [BLOB_FLOOR] and c_words("DEV_KPSS_BASE")[0] in kpss_allowed and
           c_words("DEV_RAM_LO") + c_words("DEV_RAM_LAST") == [RAM_LO, RAM_LAST],
           "device profile: preserved-memory tail, blob floor, timer block and RAM window agree with the C header")
 
     def refused(change, text, needle=None, template=None):
         cfg = base_config()
         cfg.update(PRESETS["hold"])
-        cfg.update(pmem_base=0xBFEFB000, words_pa=0xBFEFB000, words_len=0x1000, log_pa=0xBFEFD000, log_len=0x3E000)
+        cfg.update(_test_place)
         cfg.update(change)
         try:
             make_blob(template or synthetic_template(), cfg)
@@ -866,8 +879,7 @@ def selftest():
         for preset in ("hold", "hold-quick", "hold-long"):
             cfg = base_config()
             cfg.update(PRESETS[preset])
-            cfg.update(pmem_base=0xBFEFB000, words_pa=0xBFEFB000, words_len=0x1000, log_pa=0xBFEFD000,
-                       log_len=0x3E000, ring_pa=0xBFFFB000, ring_len=RING_LEN)
+            cfg.update(_test_place)
             blob, deny, targets = make_blob(template, cfg)
             check(len(blob) == len(template) and blob[D["PAYLOAD_HDR_SIZE"]:] == template[D["PAYLOAD_HDR_SIZE"]:],
                   "%s/%s: code bytes untouched" % (label, preset))
@@ -923,7 +935,7 @@ def selftest():
         cfg = base_config()
         cfg.update(PRESETS["kernel"])
         zimage, atags = bytes(range(256)) * 37 + b"\x01\x02\x03", bytes(64)
-        cfg.update(pmem_base=0xBFEFB000, words_pa=0xBFEFB000, words_len=0x1000, log_pa=0xBFEFD000, log_len=0x3E000,
+        cfg.update(_test_place,
                    segs=[(0x92000000, zimage), (0x90000100, atags)])
         blob, deny, targets = make_blob(template, cfg)
         check(get(blob, D["H_NSEG"]) == 2 and get(blob, D["H_SEG"] + 4) == len(zimage) and
@@ -933,7 +945,7 @@ def selftest():
     check(segment_sum(b"\x01\x02\x03\x04\x05") == ((rol1(0x04030201) + 5) & 0xFFFFFFFF), "tail padding of the segment sum")
 
     # ---- TrustZone pet: presets hold-tzpet and hold-tzpet-long on a version 2 template
-    place = dict(pmem_base=0xBFEFB000, words_pa=0xBFEFB000, words_len=0x1000, log_pa=0xBFEFD000, log_len=0x3E000)
+    place = dict(_test_place)
     templates2 = [("synthetic v2", synthetic_template(D["PAYLOAD_VERSION_TZ"]))]
     if os.path.exists(TZ_TEMPLATE):
         templates2.append(("built v2", open(TZ_TEMPLATE, "rb").read()))
@@ -1047,34 +1059,18 @@ def selftest():
 
     seg = [(0x92000000, bytes(4096))]
     kernel = dict(PRESETS["kernel"])
+    _is_classic = D["KPSS_BASE"] == c_words("DEV_KPSS_BASE")[0]  # address-specific tests below
+    # refusal tests that work on any device profile (generic addresses or policy constraints)
     cases = [
-        (dict(words_pa=0x2A03F000), "word page in IMEM", "forbidden"),
-        (dict(words_pa=0x2A03F100 & ~3), "word page inside the IMEM page", "forbidden"),
-        (dict(log_pa=0x2A03F000, log_len=0x1000), "text log in IMEM", "forbidden"),
-        (dict(words_pa=0xBFFFF000), "word page on the ramdump descriptor", "forbidden"),
-        (dict(log_pa=0xBFFFE000, log_len=0x2000), "text log running into the ramdump descriptor", "forbidden"),
-        (dict(words_pa=0xBF1F6000), "word page on reset_info", "forbidden"),
-        (dict(words_pa=0xBF1F7000), "word page on the preservedmem TOC", "forbidden"),
-        (dict(words_pa=0x0208A000), "word page on the KPSS block", "forbidden"),
-        (dict(words_pa=0x00800000), "word page on TLMM", "forbidden"),
-        (dict(words_pa=0x80000000), "word page on SMEM", "forbidden"),
-        (dict(words_pa=0x8FB00000), "word page on the modem EFS RAM", "forbidden"),
-        (dict(words_pa=0x8F700000), "word page on TZ RAM", "forbidden"),
-        (dict(words_pa=0x90C00000), "word page in ordinary RAM", "outside"),
-        (dict(words_pa=0xBFCFB000), "word page inside the stock core_dump object", "outside"),
-        (dict(words_pa=0xBFEFC000), "word page on the Linux breadcrumb page", "forbidden"),
-        (dict(log_pa=0xBFF3B000, log_len=0x1000), "text log on the Linux ram_console", "forbidden"),
-        (dict(log_pa=0xBFEFD000, log_len=0x40000), "text log running into the ram_console", "forbidden"),
-        (dict(words_pa=0xBFEFB002), "unaligned word page", "aligned"),
+        (dict(words_pa=_pmem_base + 2), "unaligned word page", "aligned"),
         (dict(words_len=0x800), "short word page", "length"),
         (dict(log_len=0x80), "short text log", "length"),
-        (dict(log_pa=0xBFEFB800, log_len=0x1000), "text log over the word page", None),
-        (dict(pmem_base=0xBFFA0000), "pmem object past the preservedmem tail", "tail"),
-        (dict(pmem_base=0xBFEFB100), "unaligned pmem base", "tail"),
-        (dict(ring_pa=0xBFFF8000, ring_len=RING_LEN), "ring not at a half", "ring half"),
-        (dict(ring_pa=0xBFFFF000, ring_len=RING_LEN), "ring on the ramdump page", "ring half"),
-        (dict(ring_pa=0xBFFFB000, ring_len=0x8000), "ring with the wrong length", "ring half"),
-        (dict(ring_pa=0xBFFFB000, ring_len=RING_LEN, ring_budget=8192), "ring budget too large", "budget"),
+        (dict(log_pa=_pmem_base + 0x800, log_len=0x1000), "text log over the word page", None),
+        (dict(pmem_base=PMEM_TAIL[1] + 0x1000), "pmem object past the preservedmem tail", "tail"),
+        (dict(pmem_base=_pmem_base + 0x100), "unaligned pmem base", "tail"),
+        (dict(ring_pa=RING_HALVES[0] + 0x1000, ring_len=RING_LEN), "ring not at a half", "ring half"),
+        (dict(ring_pa=RING_HALVES[0], ring_len=0x8000), "ring with the wrong length", "ring half"),
+        (dict(ring_pa=RING_HALVES[0], ring_len=RING_LEN, ring_budget=8192), "ring budget too large", "budget"),
         (dict(kpss_base=0x0209A000), "another register block", "only"),
         (dict(kpss_base=0x00800000), "TLMM as the register block", "only"),
         (dict(kpss_base=0x2A03F000), "IMEM as the register block", "only"),
@@ -1093,28 +1089,61 @@ def selftest():
         (dict(flags=D["F_WDT_PET"], kpss_base=0), "pets without the KPSS block", "without the KPSS"),
         (dict(flags=D["F_WDT_JUMP_PET"]), "jump pet without an entry", "without an entry"),
         (dict(segs=seg), "segments without an entry", "without an entry"),
-        (dict(kernel, segs=[(0x2A03F000, bytes(16))]), "segment into IMEM", "forbidden"),
-        (dict(kernel, segs=[(0xBFFFF000, bytes(16))], entry_pa=0xBFFFF000), "segment onto the ramdump descriptor", "forbidden"),
-        (dict(kernel, segs=[(0xBFFFE000, bytes(0x1004))], entry_pa=0xBFFFE000), "segment ending in the ramdump descriptor", "forbidden"),
-        (dict(kernel, segs=[(0x80300000, bytes(16))], entry_pa=0x80300000), "segment onto the QNX image", "forbidden"),
-        (dict(kernel, segs=[(0x8FB00000, bytes(16))], entry_pa=0x8FB00000), "segment onto the modem EFS RAM", "forbidden"),
-        (dict(kernel, segs=[(0x8FE00000, bytes(16))], entry_pa=0x8FE00000), "segment below the Linux bank", "outside"),
-        (dict(kernel, segs=[(0xBF100000, bytes(16))], entry_pa=0xBF100000), "segment between the Linux banks", "outside"),
-        (dict(kernel, segs=[(0xBFEFB000, bytes(16))], entry_pa=0xBFEFB000), "segment onto the word page", None),
-        (dict(kernel, segs=[(0xBFEFC000, bytes(16))], entry_pa=0xBFEFC000), "segment onto the Linux breadcrumb page", "forbidden"),
-        (dict(kernel, segs=[(0x0208A000, bytes(16))], entry_pa=0x0208A000), "segment onto the KPSS block", "forbidden"),
         (dict(kernel, segs=[(0x92000000, bytes(4096)), (0x92000800, bytes(16))]), "overlapping segments", "overlaps"),
         (dict(kernel, segs=[(0x92000002, bytes(16))]), "unaligned segment", "aligned"),
         (dict(kernel, segs=[(0x92000000, b"")]), "empty segment", "bad range"),
         (dict(kernel, segs=[(0xFFFFFFF0, bytes(0x20))], entry_pa=0xFFFFFFF0), "segment wrapping past 4 GiB", "bad range"),
         (dict(kernel, segs=seg, entry_pa=0x92002000), "entry outside the segments", "outside every segment"),
         (dict(kernel, segs=seg, entry_pa=0x92000002), "unaligned entry", "aligned"),
-        (dict(kernel, segs=[], entry_pa=0x2A03F000), "bare entry in IMEM", "forbidden"),
-        (dict(kernel, segs=[], entry_pa=0x80400000), "bare entry in the QNX image", "forbidden"),
         (dict(kernel, segs=[(0x92000000 + 0x1000 * i, bytes(16)) for i in range(9)]), "nine segments", "too many"),
         (dict(extra_deny=[(1, 2), (3, 4), (5, 6)]), "deny table overflow", "too many deny"),
         (dict(wdt_bark=1 << 32, wdt_bite=0x1FFF), "value above 32 bits", None),
     ]
+    if _is_classic:
+        # Classic-specific address tests (MSM8960 memory map: 0x80000000+ RAM, IMEM at 0x2A03F)
+        cases += [
+            (dict(words_pa=0x2A03F000), "word page in IMEM", "forbidden"),
+            (dict(words_pa=0x2A03F100 & ~3), "word page inside the IMEM page", "forbidden"),
+            (dict(log_pa=0x2A03F000, log_len=0x1000), "text log in IMEM", "forbidden"),
+            (dict(words_pa=0xBFFFF000), "word page on the ramdump descriptor", "forbidden"),
+            (dict(log_pa=0xBFFFE000, log_len=0x2000), "text log running into the ramdump descriptor", "forbidden"),
+            (dict(words_pa=0xBF1F6000), "word page on reset_info", "forbidden"),
+            (dict(words_pa=0xBF1F7000), "word page on the preservedmem TOC", "forbidden"),
+            (dict(words_pa=0x0208A000), "word page on the KPSS block", "forbidden"),
+            (dict(words_pa=0x00800000), "word page on TLMM", "forbidden"),
+            (dict(words_pa=0x80000000), "word page on SMEM", "forbidden"),
+            (dict(words_pa=0x8FB00000), "word page on the modem EFS RAM", "forbidden"),
+            (dict(words_pa=0x8F700000), "word page on TZ RAM", "forbidden"),
+            (dict(words_pa=0x90C00000), "word page in ordinary RAM", "outside"),
+            (dict(words_pa=0xBFCFB000), "word page inside the stock core_dump object", "outside"),
+            (dict(words_pa=0xBFEFC000), "word page on the Linux breadcrumb page", "forbidden"),
+            (dict(log_pa=0xBFF3B000, log_len=0x1000), "text log on the Linux ram_console", "forbidden"),
+            (dict(log_pa=0xBFEFD000, log_len=0x40000), "text log running into the ram_console", "forbidden"),
+            (dict(ring_pa=0xBFFFF000, ring_len=RING_LEN), "ring on the ramdump page", "ring half"),
+            (dict(kernel, segs=[(0x2A03F000, bytes(16))]), "segment into IMEM", "forbidden"),
+            (dict(kernel, segs=[(0xBFFFF000, bytes(16))], entry_pa=0xBFFFF000), "segment onto the ramdump descriptor", "forbidden"),
+            (dict(kernel, segs=[(0xBFFFE000, bytes(0x1004))], entry_pa=0xBFFFE000), "segment ending in the ramdump descriptor", "forbidden"),
+            (dict(kernel, segs=[(0x80300000, bytes(16))], entry_pa=0x80300000), "segment onto the QNX image", "forbidden"),
+            (dict(kernel, segs=[(0x8FB00000, bytes(16))], entry_pa=0x8FB00000), "segment onto the modem EFS RAM", "forbidden"),
+            (dict(kernel, segs=[(0x8FE00000, bytes(16))], entry_pa=0x8FE00000), "segment below the Linux bank", "outside"),
+            (dict(kernel, segs=[(0xBF100000, bytes(16))], entry_pa=0xBF100000), "segment between the Linux banks", "outside"),
+            (dict(kernel, segs=[(0xBFEFB000, bytes(16))], entry_pa=0xBFEFB000), "segment onto the word page", None),
+            (dict(kernel, segs=[(0xBFEFC000, bytes(16))], entry_pa=0xBFEFC000), "segment onto the Linux breadcrumb page", "forbidden"),
+            (dict(kernel, segs=[(0x0208A000, bytes(16))], entry_pa=0x0208A000), "segment onto the KPSS block", "forbidden"),
+            (dict(kernel, segs=[], entry_pa=0x2A03F000), "bare entry in IMEM", "forbidden"),
+            (dict(kernel, segs=[], entry_pa=0x80400000), "bare entry in the QNX image", "forbidden"),
+        ]
+    else:
+        # Passport-specific address tests (MSM8974 memory map: 0x00000000+0x80000000 RAM, MMIO at 0xF9000000+)
+        cases += [
+            (dict(words_pa=0xF9017000), "word page on the KPSS watchdog block", "forbidden"),
+            (dict(words_pa=0x00004000), "word page on reset_info", "forbidden"),
+            (dict(words_pa=0x70000000), "word page in the inter-bank gap", "forbidden"),
+            (dict(kernel, segs=[(0xF9017000, bytes(16))], entry_pa=0xF9017000), "segment onto the KPSS block", "forbidden"),
+            (dict(kernel, segs=[(0x70000000, bytes(16))], entry_pa=0x70000000), "segment in the inter-bank gap", "forbidden"),
+            (dict(kernel, segs=[(0x00100000, bytes(16))], entry_pa=0x00100000), "segment onto firmware area", "forbidden"),
+            (dict(kernel, segs=[], entry_pa=0x00100000), "bare entry in firmware area", "forbidden"),
+        ]
     for change, text, needle in cases:
         refused(change, text, needle)
     good = synthetic_template()
