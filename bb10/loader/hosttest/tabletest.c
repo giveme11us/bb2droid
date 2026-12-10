@@ -501,6 +501,10 @@ static void test_handoff(void)
     CHECK(with(OWH_O_RAM_LO, 0) == OW_E_RAM && with(OWH_O_RAM_LAST, 0xBFFFFFFFu) == OW_E_RAM);
     CHECK(with(OWH_O_KPSS_BASE, 0x0208B000u) == OW_E_KPSS && with(OWH_O_KPSS_BASE, 0x2A03F000u) == OW_E_KPSS &&
           with(OWH_O_KPSS_BASE, 0) == OW_OK);
+    /* the block's watchdog layout: the flag must match the block the device profile names */
+    CHECK(with(OWH_O_FLAGS, OWH_KPSS_LAYOUT_FLAG ^ OWH_F_WDT_KPSS_LAYOUT) == OW_E_KPSS &&
+          with(OWH_O_FLAGS, OWH_KPSS_LAYOUT_FLAG) == OW_OK);
+    CHECK(with(OWH_O_RAM_LO, OWH_RAM_LO) == OW_OK && with(OWH_O_RAM_LAST, OWH_RAM_LAST) == OW_OK);
     CHECK(with(OWH_O_NSEG, 9) == OW_E_SEGMENTS && with(OWH_O_NSEG, 8) == OW_OK); /* the table itself: ow_check_segments */
 
     /* channels: inside the first 0x40000 bytes of this boot's object, never the kernel's page */

@@ -9,7 +9,7 @@ is the default. [`devices/_template`](../../_template/) is the empty skeleton fo
 
 | File | Read by | Contents |
 |---|---|---|
-| `device-profile.h` | `bb10/common/toolio.h`, `bb10/preserved-memory`, `bb10/loader` | TrustZone RAM, the KPSS timer block, the preserved-memory region and its unused tail, the blob floor, the four ranges a handoff blob never writes, the three windows of the stock SCM buffer |
+| `device-profile.h` | `bb10/common/toolio.h`, `bb10/preserved-memory`, `bb10/loader` | The RAM window of a handoff blob, TrustZone RAM, the KPSS timer block, the preserved-memory region and its unused tail, the blob floor, the four ranges a handoff blob never writes, the three windows of the stock SCM buffer |
 | `payload-policy.py` | `bb10/payload/make-payload.py` | RAM bounds, the same deny ranges, tail and windows, the stock log ring, the two memory banks given to Linux |
 | `tzwdt-firmware-profile.h` | `bb10/tz-watchdog-state` | Size, SHA-256 and internal offsets of the stock `bide-msm8x60` and `trustzone-msm8x60` |
 

@@ -13,7 +13,7 @@ several of these values decide where a tool reads memory or where the handoff wr
 
 | File | Read by | What it must hold |
 |---|---|---|
-| `bb10/device-profile.h` | C tools under `bb10/` (`-I devices/<name>/bb10`) | Physical addresses: TrustZone RAM, the timer and watchdog block, the preserved-memory region and its unused tail, the ranges a handoff blob must never write, the windows in which the stock SCM buffer can lie |
+| `bb10/device-profile.h` | C tools under `bb10/` (`-I devices/<name>/bb10`) | Physical addresses: the RAM window of a handoff blob, TrustZone RAM, the timer and watchdog block, the preserved-memory region and its unused tail, the ranges a handoff blob must never write, the windows in which the stock SCM buffer can lie |
 | `bb10/payload-policy.py` | `bb10/payload/make-payload.py` | The same memory policy for the Python tools, plus the RAM bounds, the stock log ring and the memory banks given to Linux. The self-test of `make-payload.py` compares it with `device-profile.h` |
 | `bb10/tzwdt-firmware-profile.h` | `bb10/tz-watchdog-state` | Identity (size, SHA-256) of the two stock executables that tool reads and the offsets of the watchdog state inside them, for one firmware build |
 

@@ -27,6 +27,11 @@
 #ifndef BB2DROID_DEVICE_PROFILE_H
 #define BB2DROID_DEVICE_PROFILE_H
 
+/* The RAM window a handoff blob states in its header (payload-policy.py RAM_LO, RAM_LAST): the
+ * loader refuses a blob with another one. Both banks: 0x00000000 up to the end of the high bank. */
+#define DEV_RAM_LO   0x00000000u
+#define DEV_RAM_LAST 0xDFFFFFFFu
+
 /* TrustZone RAM (asinfo "tz_non_reloc"). A non-secure read of it may raise an external abort. */
 #define DEV_TZ_RAM_FIRST 0x0FC00000u
 #define DEV_TZ_RAM_LAST  0x0FD5FFFFu

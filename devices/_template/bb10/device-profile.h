@@ -15,6 +15,8 @@
 
 #error "devices/_template is a skeleton: copy it to devices/<name> and fill in the values"
 
+/* RAM window of a handoff blob, inclusive (payload-policy.py RAM_LO, RAM_LAST): DEV_RAM_LO,
+ * DEV_RAM_LAST */
 /* TrustZone RAM, inclusive: DEV_TZ_RAM_FIRST, DEV_TZ_RAM_LAST */
 /* Timer and watchdog block: DEV_KPSS_BASE */
 /* Preserved-memory region and its unused tail (inclusive): DEV_PMEM_BASE, DEV_PMEM_SIZE,

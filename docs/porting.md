@@ -25,7 +25,7 @@ Copy `devices/_template/` to `devices/<name>/`. Builds pick the profile with `DE
 
 | Path | Template | Contents |
 |---|---|---|
-| `bb10/device-profile.h` | yes | Physical addresses for the C tools: TrustZone RAM, the timer and watchdog block, the preserved-memory region and its unused tail, the ranges a payload must never write, the windows in which the stock SCM buffer can lie |
+| `bb10/device-profile.h` | yes | Physical addresses for the C tools: the RAM window of a payload, TrustZone RAM, the timer and watchdog block (the loader knows the MSM8960 and MSM8974 layouts of it), the preserved-memory region and its unused tail, the ranges a payload must never write, the windows in which the stock SCM buffer can lie |
 | `bb10/payload-policy.py` | yes | The same policy for the Python tools, plus the RAM bounds, the stock log ring and the memory ranges given to Linux |
 | `bb10/tzwdt-firmware-profile.h` | yes | Identity (size, SHA-256) of the two stock executables involved in the TrustZone watchdog, and where the watchdog state lives inside them |
 | `boot/*.json` | no | Boot configurations: load addresses, the preserved-memory object address, the kernel command line |

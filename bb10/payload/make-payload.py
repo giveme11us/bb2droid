@@ -843,8 +843,9 @@ def selftest():
     check(c_words("DEV_SCM_WINDOWS") == [word for pair in SCM_WINDOWS for word in pair],
           "device profile: the C and Python SCM buffer windows are the same")
     check((c_words("DEV_PMEM_TAIL_FIRST") + c_words("DEV_PMEM_TAIL_LAST")) == list(PMEM_TAIL) and
-          c_words("DEV_BLOB_FLOOR") == [HARD_DENY[SCM_DENY][1] + 1] and c_words("DEV_KPSS_BASE") == [D["KPSS_BASE"]],
-          "device profile: preserved-memory tail, blob floor and timer block agree with the C header")
+          c_words("DEV_BLOB_FLOOR") == [HARD_DENY[SCM_DENY][1] + 1] and c_words("DEV_KPSS_BASE") == [D["KPSS_BASE"]] and
+          c_words("DEV_RAM_LO") + c_words("DEV_RAM_LAST") == [RAM_LO, RAM_LAST],
+          "device profile: preserved-memory tail, blob floor, timer block and RAM window agree with the C header")
 
     def refused(change, text, needle=None, template=None):
         cfg = base_config()

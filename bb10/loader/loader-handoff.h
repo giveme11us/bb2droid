@@ -71,12 +71,42 @@
 #define OWH_LOG_MIN 256u
 #define OWH_MEM_MAX 0x40000u
 #define OWH_BUNDLE_MAX 0x00C00000u  /* blob + segment bytes: they must fit one 16 MiB buffer with the table */
+#define OWH_F_WDT_KPSS_LAYOUT 0x100u /* the payload uses the MSM8974 watchdog offsets (payload.h) */
 #define OWH_KPSS_BASE DEV_KPSS_BASE /* devices/<device>/bb10/device-profile.h */
+/* The AP watchdog registers inside the KPSS block, and what the block's base says about them. The
+ * device profile gives only the base; the two known blocks have different layouts (payload.h:
+ * APCS_WDT_* and KPSS8974_WDT_*). Any other base stops the build: the loader writes RST of this
+ * block, so a guessed offset is not acceptable.
+ *   OWH_KPSS_LAYOUT_FLAG  the value OWH_F_WDT_KPSS_LAYOUT must have in a blob that names the block
+ *   OWH_KPSS_HAS_TIMERS   1 when the block also holds the GPT and DGT counters (handoff-loader.c)
+ * The MSM8960 branch stays last: hosttest/handofftest.py reads these lines without the
+ * preprocessor (the last definition wins) and compares them with the Classic's payload.h. */
+#if DEV_KPSS_BASE == 0xF9017000u
+/* MSM8974 (Passport): a watchdog-only block (qcom,kpss-wdt), compact offsets; the timers are
+ * elsewhere. */
+#define OWH_KPSS_LAYOUT_FLAG OWH_F_WDT_KPSS_LAYOUT
+#define OWH_KPSS_HAS_TIMERS 0
+#define OWH_KPSS_WDT_RST 0x04u
+#define OWH_KPSS_WDT_EN 0x08u
+#define OWH_KPSS_WDT_STS 0x0Cu
+#define OWH_KPSS_WDT_BARK 0x10u
+#define OWH_KPSS_WDT_BITE 0x14u
+#elif DEV_KPSS_BASE == 0x0208A000u
+/* MSM8960 (Classic): the combined timer and watchdog block, apcs_tmr offsets. */
+#define OWH_KPSS_LAYOUT_FLAG 0u
+#define OWH_KPSS_HAS_TIMERS 1
 #define OWH_KPSS_WDT_RST 0x38u
 #define OWH_KPSS_WDT_EN 0x40u
 #define OWH_KPSS_WDT_STS 0x44u
 #define OWH_KPSS_WDT_BARK 0x4Cu
 #define OWH_KPSS_WDT_BITE 0x5Cu
+#else
+#error "DEV_KPSS_BASE: unknown KPSS block, the loader knows the MSM8960 and MSM8974 layouts only"
+#endif
+/* The RAM window every blob of this device states at +0x8C/+0x90 (payload-policy.py RAM_LO,
+ * RAM_LAST). Was the Classic's 0x80000000..0xFFFFFFFF written into the check. */
+#define OWH_RAM_LO DEV_RAM_LO
+#define OWH_RAM_LAST DEV_RAM_LAST
 #define OWH_BLOB_FLOOR DEV_BLOB_FLOOR /* lowest address of the blob (end of the second deny range + 1) */
 
 /* preservedmem (bb10/preserved-memory): the region, its table of contents and the free tail in which
@@ -126,7 +156,7 @@ enum ow_err {
     OW_E_CHECKSUM,
     OW_E_DENY,       /* fewer than four deny ranges, more than eight, or the first four differ */
     OW_E_RAM,        /* +0x8C / +0x90 */
-    OW_E_KPSS,       /* +0x24 is neither 0 nor 0x0208A000 */
+    OW_E_KPSS,       /* +0x24 is neither 0 nor OWH_KPSS_BASE, or names it with the other watchdog layout */
     OW_E_SEGMENTS,   /* more than eight relocation segments */
     OW_E_PMEM,       /* the object given is not page aligned or outside the preservedmem tail */
     OW_E_WORDS,      /* word page not inside the object, not page aligned, too short or denied */
@@ -153,7 +183,7 @@ enum ow_err {
     OW_E_TZ_DENY,    /* OWH_F_TZ_PET: more than seven deny ranges (the eighth slot is the window) */
     OW_E_TZ_WINDOW,  /* +0x178/+0x17C not whole pages inside one of the three QNX sysram ranges */
     OW_E_TZ_COUNT,   /* +0xBC: pets not 1..24, or no `smc` limit */
-    OW_E_TZ_KPSS,    /* +0x24 is not 0x0208A000 (the payload's clock) */
+    OW_E_TZ_KPSS,    /* +0x24 is not OWH_KPSS_BASE (the payload's clock) */
     OW_E_TZ_ROOM,    /* less than 0x400 bytes between the file and the end of the blob's memory */
     OW_E_TZBUF_WINDOW, /* the export's buffer page is not 4 KiB aligned or not inside the header's window */
     OW_E_TZBUF_OVERLAP, /* the buffer page lies on the loader's own memory, the blob, bb2droid_trace, the ring or the park page */
@@ -266,9 +296,14 @@ static inline enum ow_err ow_check_header(const unsigned char *b, uint32_t len)
     for (i = 0; i < 8; i++)
         if (ow_le32(b + OWH_O_DENY + 4 * i) != fixed[i])
             return OW_E_DENY;
-    if (ow_le32(b + OWH_O_RAM_LO) != 0x80000000u || ow_le32(b + OWH_O_RAM_LAST) != 0xFFFFFFFFu)
+    if (ow_le32(b + OWH_O_RAM_LO) != OWH_RAM_LO || ow_le32(b + OWH_O_RAM_LAST) != OWH_RAM_LAST)
         return OW_E_RAM;
     if (ow_le32(b + OWH_O_KPSS_BASE) != 0 && ow_le32(b + OWH_O_KPSS_BASE) != OWH_KPSS_BASE)
+        return OW_E_KPSS;
+    /* A blob that names the block must use this block's watchdog layout (the payload's own
+     * check in payload.c): with the wrong offsets its pet would land on another register. */
+    if (ow_le32(b + OWH_O_KPSS_BASE) != 0 &&
+        (ow_le32(b + OWH_O_FLAGS) & OWH_F_WDT_KPSS_LAYOUT) != OWH_KPSS_LAYOUT_FLAG)
         return OW_E_KPSS;
     if (ow_le32(b + OWH_O_NSEG) > OWH_MAX_SEG)
         return OW_E_SEGMENTS;
@@ -784,6 +819,8 @@ static inline enum ow_err ow_check_tz_header(const unsigned char *b)
         return OW_E_TZ_WINDOW;
     if ((count & 0xFFu) < 1 || (count & 0xFFu) > OWT_MAX_TOKENS || (count >> 8) == 0)
         return OW_E_TZ_COUNT;
+    /* The block of this device; ow_check_header() has already required the layout flag that goes
+     * with it (OWH_KPSS_LAYOUT_FLAG), so an MSM8974 blob with F_WDT_KPSS_LAYOUT passes here. */
     if (ow_le32(b + OWH_O_KPSS_BASE) != OWH_KPSS_BASE)
         return OW_E_TZ_KPSS;
     if (ow_le32(b + OWH_O_MEM_SIZE) - ow_le32(b + OWH_O_FILE_SIZE) < OWT_BYTES)

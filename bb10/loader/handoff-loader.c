@@ -70,6 +70,9 @@ _Static_assert(_NTO_TCTL_IO_PRIV == 1, "_NTO_TCTL_IO_PRIV");
 _Static_assert(_NTO_TCTL_RUNMASK == 4, "_NTO_TCTL_RUNMASK");
 
 #define TMR_BASE DEV_KPSS_BASE /* KPSS timer block, CPU0 view: devices/<device>/bb10/device-profile.h */
+/* GPT and DGT offsets of the MSM8960 combined block. On MSM8974 the block at TMR_BASE holds only
+ * the watchdog (OWH_KPSS_HAS_TIMERS 0, loader-handoff.h) and these offsets are its watchdog
+ * registers: timer_pick() and info_thread() then do not read them. */
 #define GPT_MATCH 0x04u      /* msm-3.4 arch/arm/mach-msm/timer.c: GPT regbase = base + 0x04 */
 #define GPT_COUNT 0x08u
 #define GPT_ENABLE 0x0Cu
@@ -650,6 +653,17 @@ static int timer_pick(void)
     volatile int ok = 0;
     uint32_t clk_ctl;
 
+#if !OWH_KPSS_HAS_TIMERS
+    /* MSM8974: the block at TMR_BASE is the watchdog alone, GPT_* and DGT_* would read watchdog
+     * registers. No counter is picked; the wait loops keep their iteration cap (as with --notimer),
+     * and what needs a timer that agrees with clock_gettime (--long) stays refused. */
+    out("LOADER timer block pa=0x%08lx is watchdog-only (no GPT or DGT counter): wait loops use the "
+        "iteration cap only\n", (unsigned long)TMR_BASE);
+    out("LOADER timer chosen=%s hz=%lu period=%lu (%lu us) suspect=%d\n", g_timer_name,
+        (unsigned long)g_timer_hz, (unsigned long)g_timer_period,
+        (unsigned long)ticks_us(g_timer_period), g_time_suspect);
+    return 0;
+#endif
     if (TIO_GUARD()) {
         clk_ctl = timer_reg(DGT_CLK_CTL);
         dgt.nominal = 27000000u >> ((clk_ctl & 3u) == 3u ? 2 : (clk_ctl & 3u) == 1u ? 1 : 0);
@@ -3218,7 +3232,7 @@ static void *info_thread(void *arg)
     /* The same counters seen from this core: how ClockCycles(), clock_gettime() and the two
      * timers move over 200 ms. The main thread only sleeps meanwhile, so the fault guard is
      * free. */
-    if (g_timer_map.p != NULL && !slot->cancel) {
+    if (OWH_KPSS_HAS_TIMERS && g_timer_map.p != NULL && !slot->cancel) { /* MSM8974: no counters there */
         if (TIO_GUARD()) {
             uint32_t enable = timer_reg(DGT_ENABLE);
 
